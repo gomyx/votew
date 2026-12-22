@@ -1,103 +1,69 @@
 # votew
 
-votew handles sig diff for TLS certificates with no configuration and no third-party packages.
+Systemd unit validator: votew reads service and timer files and points out settings that are legal, ignored, or quietly dangerous.
 
-votew - sig diff for TLS certificates, in Python
+## Background
 
+systemd is forgiving. Misspell `RestartSec` and the unit still loads, with one line buried in the journal. Put `StartLimitBurst` in `[Service]` instead of `[Unit]` and, depending on the version, it does nothing. votew turns these into errors you see before deploying.
 
-## Documentation
-
-- [Usage guide](./USAGE.md): commands, flags and exit codes
-- [Design notes](./DESIGN.md): scope and the decisions behind the output format
-- [FAQ](./FAQ.md): common questions about sig diff
-- [Changelog](./CHANGELOG.md): what changed in each release
-- [Examples](./EXAMPLES.md): sample inputs and the reports they produce
-- [Releases](https://github.com/gomyx/votew/releases) and [wiki](https://github.com/gomyx/votew/wiki)
-
-## Motivation
-
-It is easy to assume this is solved. It is not: clock skew on a client makes a fresh certificate look not-yet-valid, while PEM bundles can hold certificates in any order, but servers expect leaf first.
-
-## Getting it
+## Install
 
 ```sh
-pip install git+https://github.com/gomyx/votew
+dpkg -i unzet_amd64.deb
 ```
 
-Single file, standard library only. Works on Python 3.10 or newer.
+or build from source with `meson setup build && ninja -C build`. It does not need a running systemd, so it works inside a container on a build machine.
 
-## Running it
+## Checking files
 
 ```sh
-python -m votew sample.tls
+votew deploy/*.service deploy/*.timer
 ```
 
-From code:
-
-```python
-from main import run
-
-code = run(["--write", "sample.tls"])
-raise SystemExit(code)
+```
+worker.service:11  error  unknown key "RestartSecs" (did you mean RestartSec?)
+worker.service:14  warn   ExecStart uses a relative path
+worker.service:19  warn   Type=forking without PIDFile=
+worker.timer       error  no matching worker.service among the inputs
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+## Hardening score
 
-## Flags
+`votew harden worker.service` lists the sandboxing options that are absent, ordered by how much they usually buy against how likely they are to break something:
 
-| Option | Effect |
-|---|---|
-| `--format ndjson` | one JSON object per finding |
-| `--write` | save a repaired copy as <input>.fixed |
-| `--silent` | suppress output; rely on the exit code |
-| `--limit N` | inspect at most N certificates |
+1. `NoNewPrivileges=yes`
+2. `ProtectSystem=strict` with an explicit `ReadWritePaths=`
+3. `PrivateTmp=yes`
+4. `User=` or `DynamicUser=yes`
+5. `RestrictAddressFamilies=`
+6. `SystemCallFilter=@system-service`
 
-## What it catches
+Add them one at a time and restart between each. A syscall filter that is too tight shows up as a process killed by signal 31, which is confusing the first time you meet it.
 
-- The subject CN is ignored by modern clients when a SAN extension is present.
-- Intermediate certificates must be sent by the server; clients rarely fetch them.
-- Public certificate lifetimes are capped and keep getting shorter.
-- Wildcards cover exactly one label, not sub-subdomains.
+## Restart loops
 
-## Questions
+A service with `Restart=always` and no delay can burn through the default start limit in under a second and then stay dead. votew estimates how long a crashing process would keep being retried with your current values and prints that figure, for example `gives up after 0.6s`. Most people want minutes, which means raising `RestartSec` or widening `StartLimitIntervalSec`.
 
-**Is the ordering deterministic?**
-Findings are ordered by position, then by rule name.
+## Drop-ins
 
-**How big can inputs be?**
-Inputs are processed certificate by certificate, so size is bounded by disk, not memory.
+Pass the directory that holds `worker.service.d/*.conf` and the fragments are merged in lexical order before checking. Remember that list settings such as `ExecStart` accumulate across fragments until an empty assignment clears them. votew reports a second `ExecStart` in a simple service as an error and suggests the clearing line.
 
+## Targeting a version
 
-## Known gaps
-
-Only the common dialects are covered; exotic ones are reported as unknown.
-
-## Helping out
-
-If it mis-reports something, attach the input; that is all I need.
-
-## Notes on TLS certificates
-
-Clock skew on a client makes a fresh certificate look not-yet-valid. PEM bundles can hold certificates in any order, but servers expect leaf first. The subject CN is ignored by modern clients when a SAN extension is present. Intermediate certificates must be sent by the server; clients rarely fetch them. Public certificate lifetimes are capped and keep getting shorter. Wildcards cover exactly one label, not sub-subdomains.
-
-## Sample output
-
-```
-votew [pass] certificate #1: clock skew on a client makes a fresh certificate look not-ye
-votew [note] certificate #2: PEM bundles can hold certificates in any order, but servers 
-votew [pass] certificate #3: the subject CN is ignored by modern clients when a SAN exten
-votew [repair] certificate #4: intermediate certificates must be sent by the server; client
-votew [repair] certificate #5: public certificate lifetimes are capped and keep getting sho
+```sh
+votew --systemd 249 *.service
 ```
 
-## Tests
+Keys introduced after the chosen release are flagged, which saves you from developing against a newer laptop and deploying to an older server.
 
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
+## Limits
 
-## Choices made
+Template units are checked as written; specifiers like `%i` are not expanded. Generator output, sockets passed by activation and anything decided at boot are outside what a static reading can know.
 
-Findings go to stdout, diagnostics to stderr. Flags only, no config file. Output is ordered and reproducible.
+## Timers
 
-## History
+Timer files get their own checks. `OnCalendar` expressions are expanded and the next three firing moments are shown, so `Mon *-*-1..7` can be confirmed to mean the first Monday of a month. A timer without `Persistent=true` silently skips runs missed while the machine was powered off, which matters for backups on laptops and is irrelevant for a heartbeat. votew mentions it once and leaves the decision to you.
 
-- v0.1.0: initial tagged release.
+## Exit status
+
+The process returns 0 for a clean set of files, 1 when only warnings were printed and 2 for errors, so a deployment script can stop on the last and merely log the middle one.
